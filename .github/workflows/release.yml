@@ -1,0 +1,287 @@
+name: Release CI (Docker + Binaries)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '用于产物文件名的版本标签，例如 v4.2.4-zh'
+        required: true
+        default: 'v4.2.4'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - python-version: '3.14'
+            suffix: 'win10'
+          - python-version: '3.8'
+            suffix: 'win7'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "httpx[socks,http2]" rich pyinstaller pyyaml certifi
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          VERSION="${{ github.event.release.tag_name || inputs.version }}"
+          EXE_NAME="dpi_detector_${VERSION}_${{ matrix.suffix }}"
+          
+          python -m PyInstaller --onefile --console --clean \
+            --collect-all rich \
+            --collect-all httpx \
+            --collect-all certifi \
+            --collect-all yaml \
+            --add-data "domains.txt;." \
+            --add-data "tcp16.json;." \
+            --add-data "whitelist_sni.txt;." \
+            --add-data "config.yml;." \
+            --name "$EXE_NAME" \
+            dpi_detector.py
+
+      - name: Upload EXE to Release Assets
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          files: dist/*.exe
+          tag_name: ${{ github.event.release.tag_name || inputs.version }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            suffix: 'linux_x86_64'
+          - platform: linux/arm64
+            suffix: 'linux_arm64'
+          - platform: linux/arm/v7
+            suffix: 'linux_armv7'
+          - platform: linux/386
+            suffix: 'linux_x86'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Build binary inside container
+        run: |
+          VERSION="${{ github.event.release.tag_name || inputs.version }}"
+          BIN_NAME="dpi_detector_${VERSION}_${{ matrix.suffix }}"
+          
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$(pwd)":/src -w /src \
+            -e BIN_NAME="$BIN_NAME" \
+            -e PYI_STATIC_ZLIB=1 \
+            python:3.11-slim-bookworm \
+            bash -c '
+              export DEBIAN_FRONTEND=noninteractive && \
+              apt-get update && apt-get install -y --no-install-recommends binutils gcc libc6-dev zlib1g-dev && \
+              python -m pip install --upgrade pip && \
+              pip install "httpx[socks,http2]" rich pyinstaller pyyaml certifi && \
+              pyinstaller --onefile --console --clean --noconfirm \
+                --collect-all rich \
+                --collect-all httpx \
+                --collect-all certifi \
+                --collect-all yaml \
+                --add-data "domains.txt:." \
+                --add-data "tcp16.json:." \
+                --add-data "whitelist_sni.txt:." \
+                --add-data "config.yml:." \
+                --name "$BIN_NAME" \
+                dpi_detector.py && \
+              chmod +x "dist/$BIN_NAME"
+            '
+      - name: Upload binary to Release Assets
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          files: dist/dpi_detector_*_${{ matrix.suffix }}
+          tag_name: ${{ github.event.release.tag_name || inputs.version }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-macos:
+    runs-on: ${{ matrix.os }}
+    env:
+      # macos_intel: setup-python 安装的是 universal2 Python，在 ARM 运行器上
+      # 会以原生 arm 切片运行；强制让它在 Rosetta 下运行。
+      ARCHCMD: ${{ matrix.suffix == 'macos_intel' && 'arch -x86_64' || '' }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            suffix: 'macos_arm64'
+            pyarch: 'arm64'
+          - os: macos-latest
+            suffix: 'macos_intel'
+            pyarch: 'x64'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        id: py
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.pyarch }}
+
+      - name: Check Rosetta (intel only)
+        if: matrix.suffix == 'macos_intel'
+        run: arch -x86_64 /usr/bin/true
+
+      - name: Install dependencies
+        run: |
+          PY="${{ steps.py.outputs.python-path }}"
+          $ARCHCMD "$PY" -m pip install --upgrade pip
+          $ARCHCMD "$PY" -m pip install "httpx[socks,http2]" rich pyinstaller pyyaml certifi
+
+      - name: Build with PyInstaller
+        run: |
+          PY="${{ steps.py.outputs.python-path }}"
+          VERSION="${{ github.event.release.tag_name || inputs.version }}"
+          BIN_NAME="dpi_detector_${VERSION}_${{ matrix.suffix }}"
+
+          $ARCHCMD "$PY" -m PyInstaller --onefile --console --clean \
+            --collect-all rich \
+            --collect-all httpx \
+            --collect-all certifi \
+            --collect-all yaml \
+            --add-data "domains.txt:." \
+            --add-data "tcp16.json:." \
+            --add-data "whitelist_sni.txt:." \
+            --add-data "config.yml:." \
+            --name "$BIN_NAME" \
+            dpi_detector.py
+
+      - name: Check bundle architecture
+        run: |
+          BIN="dist/dpi_detector_${{ github.event.release.tag_name || inputs.version }}_${{ matrix.suffix }}"
+          ARCH="$(lipo -archs "$BIN")"
+          echo "bundle arch: $ARCH"
+          case "${{ matrix.suffix }}" in
+            macos_intel) echo "$ARCH" | grep -qw x86_64 ;;
+            macos_arm64) echo "$ARCH" | grep -qw arm64 ;;
+          esac
+
+      - name: Ad-hoc codesign
+        run: codesign --force -s - "dist/dpi_detector_${{ inputs.version || github.event.release.tag_name }}_${{ matrix.suffix }}"
+
+      - name: Upload binary to Release Assets
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          files: dist/dpi_detector_*
+          tag_name: ${{ github.event.release.tag_name || inputs.version }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  build-docker-cli:
+    # Docker 镜像仅在发布 Release 时发布：没有标签就生成不了 semver 标签
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push CLI Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-docker-web:
+    # Web 镜像仅在发布 Release 时发布（web-{{version}} 标签需要 Release 标签）
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for Web image
+        id: meta-web
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern=web-{{version}}
+            type=semver,pattern=web-{{major}}.{{minor}}
+            type=raw,value=web
+            type=raw,value=web-latest
+      - name: Build and push Web Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.web
+          push: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          tags: ${{ steps.meta-web.outputs.tags }}
+          labels: ${{ steps.meta-web.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,29 @@
+FROM python:3.14-alpine
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN apk add --no-cache ttyd \
+    && apk add --no-cache --virtual .build-deps build-base yaml-dev \
+    && pip install --no-cache-dir -r requirements.txt \
+    && apk del .build-deps \
+    && adduser -D -u 1000 app
+
+COPY app/ ./app/
+COPY cli/ ./cli/
+COPY core/ ./core/
+COPY utils/ ./utils/
+COPY dpi_detector.py .
+COPY domains.txt .
+COPY tcp16.json .
+COPY config.yml .
+COPY whitelist_sni.txt .
+RUN chown -R app:app /app
+
+EXPOSE 7681
+
+USER app
+
+# 通过 ttyd 的交互式 Web 终端：以非 root 运行 dpi_detector，无 shell 中间层
+ENTRYPOINT ["ttyd", "-p", "7681", "-W", "-t", "fontSize=16", "-t", "theme={\"background\":\"#181825\",\"foreground\":\"#cdd6f4\",\"cursor\":\"#f5e0dc\"}", "-t", "titleFixed=DPI Detector Web"]
+CMD ["python", "dpi_detector.py"]
